@@ -1,0 +1,14 @@
+{
+	"id": "easy-push",
+	"name": "Easy Push",
+	"version": "1.0.0",
+	"minAppVersion": "1.8.0",
+	"description": "Review changes and push them without the terminal.",
+	"author": "Arturs Bridaks",
+	"authorUrl": "https://github.com/artursbridaks",
+	"fundingUrl": {
+		"GitHub Sponsors": "https://github.com/sponsors/artursbridaks",
+		"Buy Me a Coffee": "https://buymeacoffee.com/artursbridaks"
+	},
+	"isDesktopOnly": true
+}
