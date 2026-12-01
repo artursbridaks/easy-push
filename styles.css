@@ -246,7 +246,7 @@
 	padding: 7px 9px;
 }
 
-.modal:has(.easy-push-diff-modal) { width: min(960px, 90vw); }
+.modal.easy-push-diff-modal { width: min(960px, 90vw); }
 .easy-push-diff-path { color: var(--text-muted); overflow-wrap: anywhere; }
 .easy-push-diff-description { margin-bottom: 10px; }
 .easy-push-diff-body {

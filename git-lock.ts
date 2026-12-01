@@ -1,6 +1,7 @@
 import { execFile } from "child_process";
 import { promises as fs, Stats } from "fs";
 import path from "path";
+import { setTimeout as sleep } from "timers/promises";
 import { promisify } from "util";
 
 const exec = promisify(execFile);
@@ -46,7 +47,10 @@ export async function withIndexLockRetry<T>(
 			if (!isIndexLockError(error)) throw error;
 			if (attempt === 0) onWaiting?.();
 			if (attempt < delays.length) {
-				await new Promise((resolve) => setTimeout(resolve, delays[attempt++]));
+				const delay = delays[attempt++];
+				await (typeof window === "undefined"
+					? sleep(delay)
+					: new Promise<void>((resolve) => window.setTimeout(resolve, delay)));
 				continue;
 			}
 			if (!onBlocked || !await onBlocked()) throw new GitBusyError();

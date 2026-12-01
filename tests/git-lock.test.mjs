@@ -156,7 +156,7 @@ test("selection controls select changed files, clear them, and stay disabled thr
 });
 
 test("last successful push time persists only on success, including when UI refresh fails", async () => {
-	const plugin = new Plugin({ vault: { adapter: { basePath: root } } });
+	const plugin = new Plugin({ vault: { adapter: { basePath: root } }, workspace: { getLeavesOfType: () => [] } });
 	let saved;
 	plugin.saveData = async data => { saved = structuredClone(data); };
 	plugin.refreshPushState = async () => { throw new Error("view refresh unavailable"); };
@@ -293,7 +293,7 @@ test("a lock cleared elsewhere is harmless", async () => {
 });
 
 test("overlapping pushes are ignored and the guard releases after failure", async () => {
-	const plugin = new Plugin({ vault: { adapter: { basePath: root } } });
+	const plugin = new Plugin({ vault: { adapter: { basePath: root } }, workspace: { getLeavesOfType: () => [] } });
 	plugin.refreshPushState = async () => {};
 	let unblock;
 	let calls = 0;
@@ -337,6 +337,20 @@ test("real Git: a push outside the configured folder is rejected before switchin
 	await assert.rejects(scopedService.pushFiles(["private.md"], "Backup", "new-branch", false), /inside your push folder/);
 	await assert.rejects(service.pushFiles(["publish/../private.md"], "Backup", "new-branch", false), /No files selected/);
 	assert.equal((await git(repo, "branch", "--show-current")).stdout, "main\n");
+	assert.equal((await git(repo, "ls-files")).stdout, "");
+});
+
+test("real Git: a custom Obsidian configuration folder is excluded from listing, preview and push", async () => {
+	const { repo } = await repository();
+	await fs.mkdir(path.join(repo, ".vault-config"));
+	await fs.writeFile(path.join(repo, ".vault-config", "settings.json"), "{}\n");
+	await fs.writeFile(path.join(repo, "note.md"), "visible\n");
+	const service = new GitService(() => ({
+		repoPath: repo, pushFolderPath: "", defaultBranch: "main", gitBinaryPath: "git",
+	}), () => repo, async () => false, () => {}, () => ".vault-config");
+	assert.deepEqual((await service.getPushFiles("all")).files.map(file => file.repoPath), ["note.md"]);
+	await assert.rejects(service.getFilePreview(".vault-config/settings.json"), /inside your push folder/);
+	await assert.rejects(service.pushFiles([".vault-config/settings.json"], "Backup", "main", false), /inside your push folder/);
 	assert.equal((await git(repo, "ls-files")).stdout, "");
 });
 

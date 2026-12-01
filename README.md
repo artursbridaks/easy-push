@@ -51,7 +51,7 @@ In the file explorer:
 
 Markers are shown on files by default. A setting can add red dots to folders that contain files ready to push.
 
-Easy Push hides common local files such as `.obsidian/`, `.trash/`, `.DS_Store`, `.git/`, `.vscode/`, and ignored files.
+Easy Push hides the vault's configured Obsidian settings folder, common local files such as `.trash/`, `.DS_Store`, `.git/`, and `.vscode/`, and files ignored by Git.
 
 ## Notes
 

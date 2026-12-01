@@ -210,11 +210,12 @@ class GitService {
 		private readonly getDefaultRepoPath: () => string | null,
 		private readonly recoverLock: (lockPath: string) => Promise<boolean>,
 		private readonly onWaiting: () => void,
+		private readonly getConfigDir: () => string = () => "",
 	) {}
 
 	async getFilePreview(filePath: string): Promise<ChangePreview> {
 		const scope = await this.getPushScope();
-		if (!isWithinScope(filePath, scope.scope) || isDefaultExcludedPushPath(filePath)) {
+		if (!isWithinScope(filePath, scope.scope) || isDefaultExcludedPushPath(filePath, this.getConfigDir())) {
 			throw new Error("Choose a file inside your push folder.");
 		}
 		const binary = this.getSettings().gitBinaryPath || "git";
@@ -404,7 +405,8 @@ class GitService {
 
 		const pushScope = await this.getPushScope();
 		const { repoPath } = pushScope;
-		if (pushFiles.some((filePath) => !isWithinScope(filePath, pushScope.scope) || isDefaultExcludedPushPath(filePath))) {
+		const configDir = this.getConfigDir();
+		if (pushFiles.some((filePath) => !isWithinScope(filePath, pushScope.scope) || isDefaultExcludedPushPath(filePath, configDir))) {
 			throw new Error("Choose files inside your push folder.");
 		}
 		const commands: GitCommandResult[] = [];
@@ -754,7 +756,8 @@ class GitService {
 	}
 
 	private async excludeIgnoredPaths(repoPath: string, filePaths: string[], budgetMs = LOCAL_GIT_IGNORE_BUDGET_MS): Promise<string[]> {
-		const pushPaths = uniqueRepoPaths(filePaths).filter((filePath) => !isDefaultExcludedPushPath(filePath));
+		const configDir = this.getConfigDir();
+		const pushPaths = uniqueRepoPaths(filePaths).filter((filePath) => !isDefaultExcludedPushPath(filePath, configDir));
 		if (pushPaths.length === 0) {
 			return [];
 		}
@@ -1724,15 +1727,21 @@ function isNonFastForwardPushError(message: string): boolean {
 
 export default class EasyPushPlugin extends Plugin {
 	settings: EasyPushSettings = { ...DEFAULT_SETTINGS };
-	git: GitService = new GitService(
+	readonly git = new GitService(
 			() => this.settings, () => getVaultBasePath(this.app),
 			(lockPath) => this.recoverIndexLock(lockPath),
 			() => {
 				this.setOperationStatus("Waiting for Git to finish...");
 				this.progressNotice?.setMessage("Easy Push: Waiting for Git to finish...");
 			},
+			() => this.app.vault.configDir,
 		);
-	view?: EasyPushView;
+
+	private get view(): EasyPushView | undefined {
+		for (const { view } of this.app.workspace.getLeavesOfType(VIEW_TYPE_EASY_PUSH)) {
+			if (view instanceof EasyPushView) return view;
+		}
+	}
 	private operationInProgress = false;
 	operationMessage = "";
 	get isBusy(): boolean { return this.operationInProgress; }
@@ -1750,19 +1759,7 @@ export default class EasyPushPlugin extends Plugin {
 
 	async onload() {
 		await this.loadSettings();
-		this.git = new GitService(
-			() => this.settings, () => getVaultBasePath(this.app),
-			(lockPath) => this.recoverIndexLock(lockPath),
-			() => {
-				this.setOperationStatus("Waiting for Git to finish...");
-				this.progressNotice?.setMessage("Easy Push: Waiting for Git to finish...");
-			},
-		);
-
-		this.registerView(VIEW_TYPE_EASY_PUSH, (leaf) => {
-			this.view = new EasyPushView(leaf, this);
-			return this.view;
-		});
+		this.registerView(VIEW_TYPE_EASY_PUSH, (leaf) => new EasyPushView(leaf, this));
 
 		this.addRibbonIcon("upload-cloud", "Easy Push", () => this.activateView());
 
@@ -1785,8 +1782,8 @@ export default class EasyPushPlugin extends Plugin {
 		});
 
 		this.addCommand({
-			id: "set-up-easy-push",
-			name: "Set up Easy Push",
+			id: "setup",
+			name: "Set up",
 			callback: () => this.setupPushing(),
 		});
 
@@ -1863,9 +1860,10 @@ export default class EasyPushPlugin extends Plugin {
 	}
 
 	async loadSettings() {
-		const savedSettings = await this.loadData();
+		const savedSettings: unknown = await this.loadData();
+		let data: Record<string, unknown> = {};
 		if (savedSettings && typeof savedSettings === "object") {
-			const data = savedSettings as Record<string, unknown>;
+			data = { ...savedSettings };
 			if (typeof data.publishFolderPath === "string" && typeof data.pushFolderPath !== "string") {
 				data.pushFolderPath = data.publishFolderPath;
 			}
@@ -1876,7 +1874,7 @@ export default class EasyPushPlugin extends Plugin {
 			delete data.publishFolderPath;
 			delete data.pullBeforePublish;
 		}
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, savedSettings);
+		this.settings = { ...DEFAULT_SETTINGS, ...data };
 	}
 
 	async saveSettings() {
@@ -2274,8 +2272,9 @@ export default class EasyPushPlugin extends Plugin {
 	}
 
 	private async refreshPushState() {
-		if (this.view?.isMounted()) {
-			await this.view.refresh();
+		const view = this.view;
+		if (view?.isMounted()) {
+			await view.refresh();
 			return;
 		}
 
@@ -2904,7 +2903,7 @@ class ChangePreviewModal extends Modal {
 	async onOpen() {
 		const { contentEl } = this;
 		contentEl.empty();
-		contentEl.addClass("easy-push-diff-modal");
+		this.modalEl.addClass("easy-push-diff-modal");
 		contentEl.createEl("h2", { text: path.posix.basename(this.file.displayPath) });
 		contentEl.createEl("p", { cls: "easy-push-diff-path", text: this.file.displayPath });
 		const description = contentEl.createDiv({ cls: "easy-push-form-description easy-push-diff-description", text: "Read-only file preview." });
@@ -3385,43 +3384,132 @@ class EasyPushSettingTab extends PluginSettingTab {
 		super(app, plugin);
 	}
 
+	getSettingDefinitions() {
+		return [
+			{
+				type: "group" as const,
+				heading: "Setup",
+				items: [{ name: "Connection", render: (setting: Setting) => this.renderConnection(setting) }],
+			},
+			{
+				name: "Commit message",
+				desc: "Choose a fixed message or an automatic backup timestamp.",
+				render: (setting: Setting) => this.renderCommitMessage(setting),
+			},
+			{
+				name: "Folder change markers",
+				desc: "Add red dots to folders that contain files ready to push. File markers stay visible.",
+				render: (setting: Setting) => setting.addToggle((toggle) =>
+					toggle.setValue(this.plugin.settings.showFolderStatusMarkers).onChange(async (value) => {
+						this.plugin.settings.showFolderStatusMarkers = value;
+						await this.plugin.saveSettings();
+						this.plugin.scheduleFileExplorerStatusRefresh(0);
+					}),
+				),
+			},
+			{
+				type: "group" as const,
+				heading: "Advanced",
+				items: [
+					{
+						name: "Push folder",
+						desc: "Optional folder inside the vault to inspect and push. Leave empty to use the whole vault.",
+						render: (setting: Setting) => setting.setClass("easy-push-wide-setting").addText((text) =>
+							text.setPlaceholder("Whole vault").setValue(this.plugin.settings.pushFolderPath).onChange(async (value) => {
+								this.plugin.settings.pushFolderPath = normalizeRepoPath(value.trim());
+								await this.plugin.saveSettings();
+							}),
+						),
+					},
+					{
+						name: "Default branch",
+						desc: "Used when Easy Push initializes a new Git repo and pre-fills the push branch.",
+						render: (setting: Setting) => setting.setClass("easy-push-wide-setting").addText((text) =>
+							text.setPlaceholder(DEFAULT_BRANCH).setValue(this.plugin.settings.defaultBranch).onChange(async (value) => {
+								this.plugin.settings.defaultBranch = normalizeBranchName(value);
+								await this.plugin.saveSettings();
+							}),
+						),
+					},
+					{
+						name: "Rebase before push",
+						desc: "After committing, rebase onto the remote branch before pushing.",
+						render: (setting: Setting) => setting.addToggle((toggle) =>
+							toggle.setValue(this.plugin.settings.pullBeforePush).onChange(async (value) => {
+								this.plugin.settings.pullBeforePush = value;
+								await this.plugin.saveSettings();
+							}),
+						),
+					},
+					{
+						name: "Repository override",
+						desc: "Optional local repository path. Leave empty to auto-detect from the vault.",
+						render: (setting: Setting) => setting
+							.setClass("easy-push-wide-setting")
+							.setDesc(createRepoPathDescription())
+							.addText((text) => text.setPlaceholder("Auto-detect from vault").setValue(this.plugin.settings.repoPath)
+								.onChange(async (value) => {
+									this.plugin.settings.repoPath = value.trim();
+									await this.plugin.saveSettings();
+								})),
+					},
+				],
+			},
+		];
+	}
+
+	// Obsidian versions before 1.13 use display(). Both renderers share the same rows.
 	display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
-		containerEl.createEl("h2", { text: "Easy Push" });
+		new Setting(containerEl).setName("Easy Push").setHeading();
 
-		containerEl.createEl("h3", { text: "Setup" });
+		const render = (row: { name: string; desc?: string; render: (setting: Setting) => void }, container: HTMLElement) => {
+			row.render(new Setting(container).setName(row.name).setDesc(row.desc ?? ""));
+		};
+		for (const definition of this.getSettingDefinitions()) {
+			if (definition.type !== "group") {
+				render(definition, containerEl);
+				continue;
+			}
+			let groupEl = containerEl;
+			if (definition.heading === "Advanced") {
+				const advanced = containerEl.createEl("details", { cls: "easy-push-advanced-settings" });
+				advanced.createEl("summary", { text: definition.heading });
+				groupEl = advanced.createDiv({ cls: "easy-push-advanced-content" });
+			} else {
+				new Setting(containerEl).setName(definition.heading).setHeading();
+			}
+			for (const row of definition.items) render(row, groupEl);
+		}
+	}
 
-		const connectionSetting = new Setting(containerEl)
-			.setClass("easy-push-setting-connection")
-			.setName("Connection")
-			.setDesc("Checking push setup...")
-			.addButton((button) =>
-				button
-					.setButtonText("Set up")
-					.setCta()
-					.onClick(async () => {
-						await this.plugin.setupPushing();
-						this.display();
-					}),
-			);
-		void this.updateConnectionSetting(connectionSetting);
+	private renderConnection(setting: Setting): void {
+		setting.setClass("easy-push-setting-connection").setDesc("Checking push setup...").addButton((button) =>
+			button.setButtonText("Set up").setCta().onClick(async () => {
+				await this.plugin.setupPushing();
+				await this.updateConnectionSetting(setting);
+			}),
+		);
+		void this.updateConnectionSetting(setting);
+	}
 
-		const messageSetting = new Setting(containerEl)
-			.setClass("easy-push-message-setting")
-			.setName("Commit message")
-			.setDesc("Choose a fixed message or an automatic backup timestamp.")
-			.addDropdown((dropdown) => dropdown
-				.addOption("custom", "Custom message")
-				.addOption("timestamp", "Backup timestamp")
-				.setValue(this.plugin.settings.commitMessageMode)
-				.onChange(async (value) => {
-					this.plugin.settings.commitMessageMode = value === "timestamp" ? "timestamp" : "custom";
-					await this.plugin.saveSettings();
-					this.display();
-				}));
+	private renderCommitMessage(setting: Setting): void {
+		setting.setClass("easy-push-message-setting").addDropdown((dropdown) => dropdown
+			.addOption("custom", "Custom message")
+			.addOption("timestamp", "Backup timestamp")
+			.setValue(this.plugin.settings.commitMessageMode)
+			.onChange(async (value) => {
+				this.plugin.settings.commitMessageMode = value === "timestamp" ? "timestamp" : "custom";
+				this.renderMessageOptions(messageOptions);
+				await this.plugin.saveSettings();
+			}));
+		const messageOptions = setting.settingEl.createDiv({ cls: "easy-push-message-options" });
+		this.renderMessageOptions(messageOptions);
+	}
 
-		const messageOptions = messageSetting.settingEl.createDiv({ cls: "easy-push-message-options" });
+	private renderMessageOptions(messageOptions: HTMLElement): void {
+		messageOptions.empty();
 		if (this.plugin.settings.commitMessageMode === "timestamp") {
 			messageOptions.createEl("label", { text: "Date format", attr: { for: "easy-push-date-format" } });
 			const input = messageOptions.createEl("input", { type: "text", cls: "easy-push-text-input", attr: { id: "easy-push-date-format", placeholder: DEFAULT_DATE_FORMAT, maxlength: "200", "aria-describedby": "easy-push-date-help easy-push-date-preview" } });
@@ -3443,73 +3531,6 @@ class EasyPushSettingTab extends PluginSettingTab {
 			input.oninput = () => { this.plugin.settings.commitMessage = input.value.trim() || DEFAULT_COMMIT_MESSAGE; };
 			input.onchange = () => { void this.plugin.saveData(this.plugin.settings).catch(() => new Notice("Easy Push: Could not save the custom message.")); };
 		}
-
-			new Setting(containerEl)
-				.setName("Folder change markers")
-				.setDesc("Add red dots to folders that contain files ready to push. File markers stay visible.")
-				.addToggle((toggle) =>
-				toggle.setValue(this.plugin.settings.showFolderStatusMarkers).onChange(async (value) => {
-					this.plugin.settings.showFolderStatusMarkers = value;
-					await this.plugin.saveSettings();
-					this.plugin.scheduleFileExplorerStatusRefresh(0);
-				}),
-			);
-
-		const advanced = containerEl.createEl("details", { cls: "easy-push-advanced-settings" });
-		advanced.createEl("summary", { text: "Advanced" });
-		const advancedEl = advanced.createDiv({ cls: "easy-push-advanced-content" });
-
-		new Setting(advancedEl)
-			.setClass("easy-push-wide-setting")
-			.setName("Push folder")
-			.setDesc("Optional folder inside the vault to inspect and push. Leave empty to use the whole vault.")
-			.addText((text) =>
-				text
-					.setPlaceholder("Whole vault")
-					.setValue(this.plugin.settings.pushFolderPath)
-					.onChange(async (value) => {
-						this.plugin.settings.pushFolderPath = normalizeRepoPath(value.trim());
-						await this.plugin.saveSettings();
-					}),
-			);
-
-		new Setting(advancedEl)
-			.setClass("easy-push-wide-setting")
-			.setName("Default branch")
-			.setDesc("Used when Easy Push initializes a new Git repo and pre-fills the push branch.")
-			.addText((text) =>
-				text
-					.setPlaceholder(DEFAULT_BRANCH)
-					.setValue(this.plugin.settings.defaultBranch)
-					.onChange(async (value) => {
-						this.plugin.settings.defaultBranch = normalizeBranchName(value);
-						await this.plugin.saveSettings();
-					}),
-			);
-
-		new Setting(advancedEl)
-			.setName("Rebase before push")
-			.setDesc("After committing, rebase onto the remote branch before pushing.")
-			.addToggle((toggle) =>
-				toggle.setValue(this.plugin.settings.pullBeforePush).onChange(async (value) => {
-					this.plugin.settings.pullBeforePush = value;
-					await this.plugin.saveSettings();
-				}),
-			);
-
-		new Setting(advancedEl)
-			.setClass("easy-push-wide-setting")
-			.setName("Repository override")
-			.setDesc(createRepoPathDescription())
-			.addText((text) =>
-				text
-					.setPlaceholder("Auto-detect from vault")
-					.setValue(this.plugin.settings.repoPath)
-					.onChange(async (value) => {
-						this.plugin.settings.repoPath = value.trim();
-						await this.plugin.saveSettings();
-					}),
-			);
 	}
 
 	private async updateConnectionSetting(setting: Setting) {
@@ -3646,13 +3667,13 @@ function fileExplorerMutationNeedsRefresh(mutations: MutationRecord[]): boolean 
 		}
 
 		for (const node of Array.from(mutation.addedNodes)) {
-			if (node instanceof HTMLElement && nodeMatchesFileExplorerPath(node)) {
+			if (node.instanceOf(HTMLElement) && nodeMatchesFileExplorerPath(node)) {
 				return true;
 			}
 		}
 
 		for (const node of Array.from(mutation.removedNodes)) {
-			if (node instanceof HTMLElement && nodeMatchesFileExplorerPath(node)) {
+			if (node.instanceOf(HTMLElement) && nodeMatchesFileExplorerPath(node)) {
 				return true;
 			}
 		}
@@ -3665,11 +3686,13 @@ function nodeMatchesFileExplorerPath(node: HTMLElement): boolean {
 	return Boolean(node.getAttr("data-path") || node.querySelector("[data-path]"));
 }
 
-function isDefaultExcludedPushPath(filePath: string): boolean {
-	const parts = normalizeRepoPath(filePath).split("/");
+function isDefaultExcludedPushPath(filePath: string, configDir: string): boolean {
+	const normalized = normalizeRepoPath(filePath);
+	const configPath = normalizeRepoPath(configDir);
+	if (configPath && `/${normalized}/`.includes(`/${configPath}/`)) return true;
+	const parts = normalized.split("/");
 	return parts.some((part) =>
 		part === ".git" ||
-		part === ".obsidian" ||
 		part === ".smart-env" ||
 		part === ".trash" ||
 		part === ".vscode" ||
@@ -3728,7 +3751,7 @@ function setupStatusDescription(status: RepositorySetupStatus): string {
 }
 
 function createConnectionDescription(status: RepositorySetupStatus): DocumentFragment {
-	const fragment = document.createDocumentFragment();
+	const fragment = createFragment();
 	const summary = fragment.createDiv({ cls: "easy-push-connection-summary" });
 	summary.createDiv({
 		cls: status.ready ? "easy-push-connection-ready" : "easy-push-connection-needed",
@@ -3809,7 +3832,7 @@ function getVaultBasePath(app: App): string | null {
 }
 
 function createRepoPathDescription(): DocumentFragment {
-	const fragment = document.createDocumentFragment();
+	const fragment = createFragment();
 	fragment.appendText("Optional. Leave empty unless the Git repository is outside this vault. Use a local folder path, not a remote URL. Example: ");
 	fragment.createEl("code", { text: "/Users/you/Projects/notes-repo" });
 	return fragment;
