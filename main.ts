@@ -12,12 +12,18 @@ import {
 	TFile,
 	WorkspaceLeaf,
 	normalizePath,
+	moment,
 } from "obsidian";
 import { execFile, spawn } from "child_process";
 import { promises as fs } from "fs";
 import path from "path";
 import { promisify } from "util";
 
+import { gitEnvironment, withIndexLockRetry, inspectIndexLock, removeInspectedLock, LockInspection, GitBusyError } from "./git-lock";
+
+import { readChangePreview, ChangePreview } from "./change-preview";
+
+const DEFAULT_DATE_FORMAT = "YYYY-MM-DD HH:mm:ss";
 const VIEW_TYPE_EASY_PUSH = "easy-push-view";
 const DEFAULT_COMMIT_MESSAGE = "update content";
 const DEFAULT_BRANCH = "main";
@@ -46,6 +52,9 @@ interface EasyPushSettings {
 	repoPath: string;
 	pushFolderPath: string;
 	commitMessage: string;
+	commitMessageMode: "custom" | "timestamp";
+	dateFormat: string;
+	lastSuccessfulPush: string;
 	pullBeforePush: boolean;
 	showFolderStatusMarkers: boolean;
 	gitBinaryPath: string;
@@ -56,6 +65,9 @@ const DEFAULT_SETTINGS: EasyPushSettings = {
 	repoPath: "",
 	pushFolderPath: "",
 	commitMessage: DEFAULT_COMMIT_MESSAGE,
+	commitMessageMode: "custom",
+	dateFormat: DEFAULT_DATE_FORMAT,
+	lastSuccessfulPush: "",
 	pullBeforePush: true,
 	showFolderStatusMarkers: false,
 	gitBinaryPath: "git",
@@ -145,6 +157,9 @@ interface FileExplorerPathTarget {
 }
 
 interface PushConfirmationOptions {
+	timestampCommitMessage?: boolean;
+	dateFormat?: string;
+	previewFile?: (filePath: string) => void;
 	title: string;
 	files: string[];
 	commitMessage: string;
@@ -193,7 +208,30 @@ class GitService {
 	constructor(
 		private readonly getSettings: () => EasyPushSettings,
 		private readonly getDefaultRepoPath: () => string | null,
+		private readonly recoverLock: (lockPath: string) => Promise<boolean>,
+		private readonly onWaiting: () => void,
 	) {}
+
+	async getFilePreview(filePath: string): Promise<ChangePreview> {
+		const scope = await this.getPushScope();
+		if (!isWithinScope(filePath, scope.scope) || isDefaultExcludedPushPath(filePath)) {
+			throw new Error("Choose a file inside your push folder.");
+		}
+		const binary = this.getSettings().gitBinaryPath || "git";
+		try {
+			return await readChangePreview(binary, scope.repoPath, filePath);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT" || path.isAbsolute(binary)) throw error;
+			for (const fallback of COMMON_GIT_PATHS) {
+				try {
+					return await readChangePreview(fallback, scope.repoPath, filePath);
+				} catch (fallbackError) {
+					if ((fallbackError as NodeJS.ErrnoException).code !== "ENOENT") throw fallbackError;
+				}
+			}
+			throw error;
+		}
+	}
 
 	async getPushFiles(filter: FileFilter, limit = FILE_LIST_PAGE_SIZE): Promise<PushFilesResult> {
 		return filter === "all" ? this.getAllPushFiles(limit) : this.getChangedPushFiles(limit);
@@ -364,7 +402,11 @@ class GitService {
 			throw new Error("No files selected.");
 		}
 
-		const repoPath = await this.getRepoRoot();
+		const pushScope = await this.getPushScope();
+		const { repoPath } = pushScope;
+		if (pushFiles.some((filePath) => !isWithinScope(filePath, pushScope.scope) || isDefaultExcludedPushPath(filePath))) {
+			throw new Error("Choose files inside your push folder.");
+		}
 		const commands: GitCommandResult[] = [];
 		const targetBranch = await this.checkoutPushBranch(repoPath, commands, branchName);
 		const syncBefore = await this.getSyncStatusForRepo(repoPath);
@@ -373,12 +415,11 @@ class GitService {
 		try {
 			commands.push(await this.gitWithPathspec(["commit", "--only", "-m", commitMessage || DEFAULT_COMMIT_MESSAGE], pushFiles, repoPath));
 		} catch (error) {
-			await this.rollbackStagedPushFiles(repoPath, stagedByPush.filePaths);
+			if (!(error instanceof GitBusyError)) await this.rollbackStagedPushFiles(repoPath, stagedByPush.filePaths);
 			throw error;
 		}
-			await this.pushAfterOptionalRebase(repoPath, commands, pullBeforePush, syncBefore, targetBranch);
+		await this.pushAfterOptionalRebase(repoPath, commands, pullBeforePush, syncBefore, targetBranch);
 
-		const pushScope = await this.getPushScope();
 		const remainingChanges = await this.changedPathspecFiles(repoPath, ["--", pushScope.scope], NO_GIT_ENTRY_LIMIT, 0);
 		const remainingSelectedChanges = remainingChanges.entries.filter((entry) =>
 			pushFiles.some((filePath) => isRepoPathMatch(entry.filePath, filePath) || isRepoPathMatch(filePath, entry.filePath)),
@@ -425,7 +466,7 @@ class GitService {
 				filePaths: untrackedFiles,
 			};
 		} catch (error) {
-			await this.rollbackStagedPushFiles(repoPath, untrackedFiles);
+			if (!(error instanceof GitBusyError)) await this.rollbackStagedPushFiles(repoPath, untrackedFiles);
 			throw error;
 		}
 	}
@@ -472,7 +513,7 @@ class GitService {
 
 		try {
 			const result = await this.runGit(["rev-parse", "--show-toplevel"], startingPath);
-			return path.resolve(result.stdout.trim());
+			return parseGitAbsolutePath(result.stdout);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			throw new Error(
@@ -491,7 +532,7 @@ class GitService {
 
 		try {
 			const result = await this.runGit(["rev-parse", "--show-toplevel"], startingPath);
-			repoPath = path.resolve(result.stdout.trim());
+			repoPath = parseGitAbsolutePath(result.stdout);
 		} catch {
 			hasRepo = false;
 		}
@@ -521,9 +562,10 @@ class GitService {
 		let repoPath = status.repoPath;
 
 		if (!status.hasRepo) {
+			await this.assertValidBranchName(startingPath, branch);
 			commands.push(await this.runGit(["init"], startingPath));
 			repoPath = startingPath;
-			commands.push(await this.runGit(["branch", "-M", branch], repoPath));
+			commands.push(await this.runGit(["branch", "-M", "--", branch], repoPath));
 			status = {
 				repoPath,
 				hasRepo: true,
@@ -542,9 +584,9 @@ class GitService {
 		}
 
 		if (status.remoteUrl) {
-			commands.push(await this.runGit(["remote", "set-url", "origin", remoteUrl], repoPath));
+			commands.push(await this.runGit(["remote", "set-url", "--", "origin", remoteUrl], repoPath));
 		} else {
-			commands.push(await this.runGit(["remote", "add", "origin", remoteUrl], repoPath));
+			commands.push(await this.runGit(["remote", "add", "--", "origin", remoteUrl], repoPath));
 		}
 
 		return commands;
@@ -944,7 +986,7 @@ class GitService {
 		}
 
 		if (await this.localBranchExists(repoPath, targetBranch)) {
-			commands.push(await this.runGit(["switch", targetBranch], repoPath));
+			commands.push(await this.runGit(["switch", "--", targetBranch], repoPath));
 			return targetBranch;
 		}
 
@@ -960,7 +1002,8 @@ class GitService {
 	}
 
 	private async assertValidBranchName(repoPath: string, branchName: string) {
-		await this.runGit(["check-ref-format", "--branch", branchName], repoPath);
+		if (branchName.startsWith("-") || branchName === "HEAD") throw new Error("Enter a valid Git branch name.");
+		await this.runGit(["check-ref-format", `refs/heads/${branchName}`], repoPath);
 	}
 
 	private async localBranchExists(repoPath: string, branchName: string): Promise<boolean> {
@@ -1067,17 +1110,26 @@ class GitService {
 		}
 	}
 
+	private async executeWithLockRecovery<T>(gitBinary: string, cwd: string, command: () => Promise<T>): Promise<T> {
+		return withIndexLockRetry(command, async () => {
+			// Ask Git for the actual index location: .git may be a file in worktrees.
+			const result = await execGitFile(gitBinary, ["rev-parse", "--absolute-git-dir"], cwd, 5000);
+			return this.recoverLock(path.join(parseGitAbsolutePath(result.stdout), "index.lock"));
+		}, this.onWaiting);
+	}
+
 	private async runGit(args: string[], cwd: string): Promise<GitCommandResult> {
 		const settings = this.getSettings();
 		const gitBinary = settings.gitBinaryPath || "git";
 		try {
-			const result = await execGitFile(gitBinary, args, cwd, gitTimeoutMs(args));
+			const result = await this.executeWithLockRecovery(gitBinary, cwd, () => execGitFile(gitBinary, args, cwd, gitTimeoutMs(args)));
 			return {
 				command: `${gitBinary} ${args.join(" ")}`,
 				stdout: result.stdout,
 				stderr: result.stderr,
 			};
 		} catch (error) {
+			if (error instanceof GitBusyError) throw error;
 			const failed = error as {
 				code?: string;
 				killed?: boolean;
@@ -1090,7 +1142,7 @@ class GitService {
 				for (const fallback of COMMON_GIT_PATHS) {
 					try {
 						await fs.access(fallback);
-						const result = await execGitFile(fallback, args, cwd, gitTimeoutMs(args));
+						const result = await this.executeWithLockRecovery(fallback, cwd, () => execGitFile(fallback, args, cwd, gitTimeoutMs(args)));
 						return {
 							command: `${fallback} ${args.join(" ")}`,
 							stdout: result.stdout,
@@ -1119,7 +1171,7 @@ class GitService {
 		const settings = this.getSettings();
 		const gitBinary = settings.gitBinaryPath || "git";
 		try {
-			const result = await execGitFileWithExitCodes(gitBinary, args, cwd, gitTimeoutMs(args), successExitCodes);
+			const result = await this.executeWithLockRecovery(gitBinary, cwd, () => execGitFileWithExitCodes(gitBinary, args, cwd, gitTimeoutMs(args), successExitCodes));
 			return {
 				code: result.code,
 				command: `${gitBinary} ${args.join(" ")}`,
@@ -1127,6 +1179,7 @@ class GitService {
 				stderr: result.stderr,
 			};
 		} catch (error) {
+			if (error instanceof GitBusyError) throw error;
 			const failed = error as {
 				code?: number | string;
 				killed?: boolean;
@@ -1139,7 +1192,7 @@ class GitService {
 				for (const fallback of COMMON_GIT_PATHS) {
 					try {
 						await fs.access(fallback);
-						const result = await execGitFileWithExitCodes(fallback, args, cwd, gitTimeoutMs(args), successExitCodes);
+						const result = await this.executeWithLockRecovery(fallback, cwd, () => execGitFileWithExitCodes(fallback, args, cwd, gitTimeoutMs(args), successExitCodes));
 						return {
 							code: result.code,
 							command: `${fallback} ${args.join(" ")}`,
@@ -1169,13 +1222,14 @@ class GitService {
 		const settings = this.getSettings();
 		const gitBinary = settings.gitBinaryPath || "git";
 		try {
-			const result = await execGitFileWithStdin(gitBinary, args, cwd, gitTimeoutMs(args), input);
+			const result = await this.executeWithLockRecovery(gitBinary, cwd, () => execGitFileWithStdin(gitBinary, args, cwd, gitTimeoutMs(args), input));
 			return {
 				command: `${gitBinary} ${args.join(" ")}${commandSuffix}`,
 				stdout: result.stdout,
 				stderr: result.stderr,
 			};
 		} catch (error) {
+			if (error instanceof GitBusyError) throw error;
 			const failed = error as {
 				code?: string;
 				killed?: boolean;
@@ -1188,7 +1242,7 @@ class GitService {
 				for (const fallback of COMMON_GIT_PATHS) {
 					try {
 						await fs.access(fallback);
-						const result = await execGitFileWithStdin(fallback, args, cwd, gitTimeoutMs(args), input);
+						const result = await this.executeWithLockRecovery(fallback, cwd, () => execGitFileWithStdin(fallback, args, cwd, gitTimeoutMs(args), input));
 						return {
 							command: `${fallback} ${args.join(" ")}${commandSuffix}`,
 							stdout: result.stdout,
@@ -1227,6 +1281,12 @@ async function assertLocalFolderPath(repoPath: string) {
 	}
 }
 
+function parseGitAbsolutePath(stdout: string): string {
+	const absolutePath = stdout.replace(/\r?\n$/, "");
+	if (!path.isAbsolute(absolutePath)) throw new Error("Git did not return an absolute repository path.");
+	return absolutePath;
+}
+
 function isRemoteRepoPath(repoPath: string): boolean {
 	return /^(https?:\/\/|ssh:\/\/|git@)/i.test(repoPath);
 }
@@ -1234,6 +1294,7 @@ function isRemoteRepoPath(repoPath: string): boolean {
 async function execGitFile(gitBinary: string, args: string[], cwd: string, timeout: number) {
 	return execFileAsync(gitBinary, args, {
 		cwd,
+		env: gitEnvironment(),
 		maxBuffer: 1024 * 1024 * 10,
 		timeout,
 	});
@@ -1249,6 +1310,7 @@ function execGitFileWithExitCodes(
 	return new Promise((resolve, reject) => {
 		const child = spawn(gitBinary, args, {
 			cwd,
+			env: gitEnvironment(),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		let stdout = "";
@@ -1327,6 +1389,7 @@ function execGitFileWithStdin(
 	return new Promise((resolve, reject) => {
 		const child = spawn(gitBinary, args, {
 			cwd,
+			env: gitEnvironment(),
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		let stdout = "";
@@ -1426,6 +1489,7 @@ function collectGitEntries(gitBinary: string, args: string[], cwd: string, limit
 	return new Promise((resolve, reject) => {
 		const child = spawn(gitBinary, args, {
 			cwd,
+			env: gitEnvironment(),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		const entries: string[] = [];
@@ -1522,6 +1586,7 @@ function collectGitEntriesFromStdin(
 	return new Promise((resolve, reject) => {
 		const child = spawn(gitBinary, args, {
 			cwd,
+			env: gitEnvironment(),
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		const entries: string[] = [];
@@ -1659,8 +1724,24 @@ function isNonFastForwardPushError(message: string): boolean {
 
 export default class EasyPushPlugin extends Plugin {
 	settings: EasyPushSettings = { ...DEFAULT_SETTINGS };
-	git: GitService = new GitService(() => this.settings, () => getVaultBasePath(this.app));
+	git: GitService = new GitService(
+			() => this.settings, () => getVaultBasePath(this.app),
+			(lockPath) => this.recoverIndexLock(lockPath),
+			() => {
+				this.setOperationStatus("Waiting for Git to finish...");
+				this.progressNotice?.setMessage("Easy Push: Waiting for Git to finish...");
+			},
+		);
 	view?: EasyPushView;
+	private operationInProgress = false;
+	operationMessage = "";
+	get isBusy(): boolean { return this.operationInProgress; }
+	private setOperationStatus(message: string) {
+		this.operationMessage = message;
+		this.view?.setStatusMessage(message);
+		this.view?.updateActivity();
+	}
+	private progressNotice?: Notice;
 	private fileStatus = new Map<string, PushState>();
 	private refreshTimer?: number;
 	private explorerRefreshTimer?: number;
@@ -1669,7 +1750,14 @@ export default class EasyPushPlugin extends Plugin {
 
 	async onload() {
 		await this.loadSettings();
-		this.git = new GitService(() => this.settings, () => getVaultBasePath(this.app));
+		this.git = new GitService(
+			() => this.settings, () => getVaultBasePath(this.app),
+			(lockPath) => this.recoverIndexLock(lockPath),
+			() => {
+				this.setOperationStatus("Waiting for Git to finish...");
+				this.progressNotice?.setMessage("Easy Push: Waiting for Git to finish...");
+			},
+		);
 
 		this.registerView(VIEW_TYPE_EASY_PUSH, (leaf) => {
 			this.view = new EasyPushView(leaf, this);
@@ -1797,6 +1885,10 @@ export default class EasyPushPlugin extends Plugin {
 	}
 
 	async pushCurrentFile() {
+		if (this.operationInProgress) {
+			new Notice("Easy Push: A Git operation is already in progress.");
+			return;
+		}
 		const file = this.getActiveFile();
 		if (!file) {
 			new Notice("Easy Push: No active file.");
@@ -1836,6 +1928,10 @@ export default class EasyPushPlugin extends Plugin {
 	}
 
 	async pushVaultFile(file: TFile) {
+		if (this.operationInProgress) {
+			new Notice("Easy Push: A Git operation is already in progress.");
+			return;
+		}
 		if (!await this.ensureRepositoryReady()) {
 			return;
 		}
@@ -1879,6 +1975,10 @@ export default class EasyPushPlugin extends Plugin {
 	}
 
 	async pushSelectedFiles() {
+		if (this.operationInProgress) {
+			new Notice("Easy Push: A Git operation is already in progress.");
+			return;
+		}
 		const selectedFiles = this.view?.getSelectedFiles() ?? [];
 		if (selectedFiles.length === 0) {
 			new Notice("Easy Push: No changed files selected.");
@@ -1912,6 +2012,10 @@ export default class EasyPushPlugin extends Plugin {
 	}
 
 	async pushAllUnpushedFiles() {
+		if (this.operationInProgress) {
+			new Notice("Easy Push: A Git operation is already in progress.");
+			return;
+		}
 		if (!await this.ensureRepositoryReady()) {
 			return;
 		}
@@ -1964,6 +2068,10 @@ export default class EasyPushPlugin extends Plugin {
 	}
 
 	async setupPushing(status?: RepositorySetupStatus): Promise<boolean> {
+		if (this.operationInProgress) {
+			new Notice("Easy Push: A Git operation is already in progress.");
+			return false;
+		}
 		let setupStatus = status;
 		try {
 			setupStatus = setupStatus ?? await this.git.getRepoSetupStatus();
@@ -1978,6 +2086,11 @@ export default class EasyPushPlugin extends Plugin {
 			return false;
 		}
 
+		if (this.operationInProgress) {
+			new Notice("Easy Push: A Git operation is already in progress.");
+			return false;
+		}
+		this.operationInProgress = true;
 		try {
 			await this.git.setupRepository(setup);
 			this.settings.defaultBranch = normalizeBranchName(setup.branch);
@@ -1989,12 +2102,21 @@ export default class EasyPushPlugin extends Plugin {
 			const message = error instanceof Error ? error.message : String(error);
 			new Notice(`Easy Push setup failed: ${message}`, 10000);
 			return false;
+		} finally {
+			this.operationInProgress = false;
 		}
 	}
 
 	private async confirmPush(options: PushConfirmationOptions): Promise<PushConfirmationResult | null> {
 		return new Promise((resolve) => {
-			new PushConfirmModal(this.app, options, resolve).open();
+			new PushConfirmModal(this.app, {
+				...options,
+				previewFile: (filePath) => new ChangePreviewModal(this.app, this.git, { repoPath: filePath, displayPath: filePath }).open(),
+				timestampCommitMessage: this.settings.commitMessageMode === "timestamp",
+				dateFormat: this.settings.dateFormat,
+				commitMessage: this.settings.commitMessageMode === "timestamp"
+					? formatBackupCommitMessage(new Date(), this.settings.dateFormat) : this.settings.commitMessage,
+			}, resolve).open();
 		});
 	}
 
@@ -2097,14 +2219,41 @@ export default class EasyPushPlugin extends Plugin {
 		});
 	}
 
+	private async recoverIndexLock(lockPath: string): Promise<boolean> {
+		const inspection = await inspectIndexLock(lockPath);
+		this.progressNotice?.setMessage("Easy Push: Push paused. Review the Git lock to continue.");
+		this.setOperationStatus("Push paused: Git lock needs attention.");
+		const retry = await new Promise<boolean>((resolve) => new GitLockModal(this.app, inspection, resolve).open());
+		if (retry) {
+			this.progressNotice?.setMessage("Easy Push: Continuing push...");
+			this.setOperationStatus("Continuing push...");
+		}
+		return retry;
+	}
+
 	private async runPush(action: () => Promise<PushResult>) {
+		if (this.operationInProgress) {
+			new Notice("Easy Push: A Git operation is already in progress.");
+			return;
+		}
+		this.operationInProgress = true;
+		const progress = this.progressNotice = new Notice("Easy Push: Pushing...", 0);
 		try {
-			this.view?.setStatusMessage("Pushing...");
-			new Notice("Easy Push: Pushing...", 5000);
+			this.setOperationStatus("Pushing...");
 			const result = await action();
-			await this.refreshPushState();
+			this.settings.lastSuccessfulPush = new Date().toISOString();
+			try {
+				await this.saveData(this.settings);
+			} catch {
+				new Notice("Easy Push: Push succeeded, but the last-push time could not be saved.");
+			}
+			try {
+				await this.refreshPushState();
+			} catch {
+				new Notice("Easy Push: Push succeeded. Refresh the file list to update its status.");
+			}
 			const summary = pushResultSummary(result);
-			this.view?.setStatusMessage(summary);
+			this.setOperationStatus(summary);
 			new Notice(`Easy Push: ${summary}`, 15000);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -2113,7 +2262,14 @@ export default class EasyPushPlugin extends Plugin {
 			} catch {
 				this.view?.setStatusMessage("Push failed");
 			}
-			new Notice(`Easy Push failed: ${message}`, 15000);
+			this.setOperationStatus(error instanceof GitBusyError ? "Push paused: Git is busy. Retry when ready." : "Push failed. Your local changes are preserved.");
+			new Notice(`Easy Push: ${message}`, 15000);
+		} finally {
+			progress.hide();
+			this.progressNotice = undefined;
+			this.operationInProgress = false;
+			this.operationMessage = "";
+			this.view?.updateActivity();
 		}
 	}
 
@@ -2341,6 +2497,10 @@ export default class EasyPushPlugin extends Plugin {
 		return repoPathByVaultPath;
 	}
 
+	previewFile(file: PushFile) {
+		new ChangePreviewModal(this.app, this.git, file).open();
+	}
+
 	private getActiveFile(): TFile | null {
 		return this.app.workspace.getActiveFile();
 	}
@@ -2374,6 +2534,12 @@ class EasyPushView extends ItemView {
 	private listLimited = false;
 	private listEl?: HTMLElement;
 	private actionButton?: HTMLButtonElement;
+	private allButton?: HTMLButtonElement;
+	private selectAllButton?: HTMLButtonElement;
+	private clearButton?: HTMLButtonElement;
+	private selectionEl?: HTMLElement;
+	private lastPushEl?: HTMLElement;
+	private spinnerEl?: HTMLElement;
 	private statusEl?: HTMLElement;
 	private filterButtons = new Map<FileFilter, HTMLButtonElement>();
 
@@ -2411,7 +2577,11 @@ class EasyPushView extends ItemView {
 		setIcon(refreshButton, "refresh-cw");
 		this.registerDomEvent(refreshButton, "click", () => this.refresh());
 
-		this.statusEl = container.createDiv({ cls: "easy-push-status" });
+		const statusLine = container.createDiv({ cls: "easy-push-status-line" });
+		this.spinnerEl = statusLine.createSpan({ cls: "easy-push-spinner", attr: { "aria-hidden": "true" } });
+		setIcon(this.spinnerEl, "loader-circle");
+		this.statusEl = statusLine.createDiv({ cls: "easy-push-status", attr: { role: "status", "aria-live": "polite" } });
+		this.lastPushEl = container.createDiv({ cls: "easy-push-last-push" });
 
 		const filterTabs = container.createDiv({
 			cls: "easy-push-filter-tabs",
@@ -2428,8 +2598,24 @@ class EasyPushView extends ItemView {
 		});
 		this.registerDomEvent(this.actionButton, "click", () => this.plugin.pushSelectedFiles());
 
-		const allButton = actions.createEl("button", { text: "Push all" });
-		this.registerDomEvent(allButton, "click", () => this.plugin.pushAllUnpushedFiles());
+		this.allButton = actions.createEl("button", { text: "Push all" });
+		this.registerDomEvent(this.allButton, "click", () => this.plugin.pushAllUnpushedFiles());
+
+		const selection = container.createDiv({ cls: "easy-push-selection" });
+		this.selectionEl = selection.createSpan({ attr: { "aria-live": "polite" } });
+		const selectionActions = selection.createDiv({ cls: "easy-push-selection-actions" });
+		this.selectAllButton = selectionActions.createEl("button", { text: "Select all" });
+		this.clearButton = selectionActions.createEl("button", { text: "Clear" });
+		this.registerDomEvent(this.selectAllButton, "click", () => {
+			if (this.plugin.isBusy) return;
+			for (const file of this.files) if (file.state === "unpushed") this.selected.add(file.repoPath);
+			this.renderFiles();
+		});
+		this.registerDomEvent(this.clearButton, "click", () => {
+			if (this.plugin.isBusy) return;
+			this.selected.clear();
+			this.renderFiles();
+		});
 
 		this.listEl = container.createDiv({ cls: "easy-push-list" });
 		await this.refresh();
@@ -2444,7 +2630,17 @@ class EasyPushView extends ItemView {
 	}
 
 	setStatusMessage(message: string) {
-		this.statusEl?.setText(message);
+		this.statusEl?.setText(this.plugin.isBusy && this.plugin.operationMessage ? this.plugin.operationMessage : message);
+	}
+
+	updateActivity() {
+		this.updateActionState();
+		this.spinnerEl?.toggleClass("is-active", this.plugin.isBusy);
+		if (this.lastPushEl) {
+			const date = new Date(this.plugin.settings.lastSuccessfulPush);
+			this.lastPushEl.setText(Number.isNaN(date.getTime()) ? "No successful push recorded yet" : `Last pushed: ${date.toLocaleString()}`);
+			this.lastPushEl.setAttr("title", "Last successful push from Easy Push on this vault.");
+		}
 	}
 
 	async refresh() {
@@ -2452,7 +2648,8 @@ class EasyPushView extends ItemView {
 			return;
 		}
 
-		this.statusEl.setText("Loading file status...");
+		this.setStatusMessage("Loading file status...");
+		this.updateActivity();
 		this.listEl.empty();
 
 		try {
@@ -2477,7 +2674,7 @@ class EasyPushView extends ItemView {
 			this.changedFileCount = result.changedFiles;
 			this.syncStatus = await this.plugin.git.getSyncStatus();
 			this.listLimited = result.limited;
-			const currentPaths = new Set(this.files.map((file) => file.repoPath));
+			const currentPaths = new Set(this.files.filter(file => file.state === "unpushed").map((file) => file.repoPath));
 			for (const selectedPath of Array.from(this.selected)) {
 				if (!currentPaths.has(selectedPath)) {
 					this.selected.delete(selectedPath);
@@ -2498,8 +2695,8 @@ class EasyPushView extends ItemView {
 				return;
 			}
 
-			this.statusEl.setText(message);
-			this.updateActionState();
+			this.setStatusMessage(message);
+			this.updateActivity();
 		}
 	}
 
@@ -2543,7 +2740,8 @@ class EasyPushView extends ItemView {
 
 		listEl.empty();
 		const visibleFiles = this.files;
-		statusEl.setText(this.statusText());
+		this.setStatusMessage(this.statusText());
+		this.updateActivity();
 
 		if (visibleFiles.length === 0) {
 			listEl.createDiv({
@@ -2558,15 +2756,17 @@ class EasyPushView extends ItemView {
 
 		for (const file of visibleFiles) {
 			const row = listEl.createDiv({
-				cls: `easy-push-row is-${file.state}`,
+				cls: `easy-push-row is-${file.state}${this.selected.has(file.repoPath) ? " is-selected" : ""}`,
 				attr: {
 					role: "button",
+					title: file.displayPath,
+					"aria-label": `${file.displayPath}, ${file.statusText}`,
 					tabindex: "0",
 				},
 			});
 			this.registerDomEvent(row, "click", () => this.plugin.openVaultFile(file.vaultPath));
 			this.registerDomEvent(row, "keydown", (event) => {
-				if (event.key === "Enter" || event.key === " ") {
+				if (event.target === row && (event.key === "Enter" || event.key === " ")) {
 					event.preventDefault();
 					void this.plugin.openVaultFile(file.vaultPath);
 				}
@@ -2586,6 +2786,7 @@ class EasyPushView extends ItemView {
 					} else {
 						this.selected.delete(file.repoPath);
 					}
+					row.toggleClass("is-selected", checkbox.checked);
 					this.updateActionState();
 				});
 			} else {
@@ -2593,8 +2794,15 @@ class EasyPushView extends ItemView {
 			}
 
 			const info = row.createDiv({ cls: "easy-push-file-info" });
-			info.createDiv({ cls: "easy-push-file-path", text: file.displayPath });
-			info.createDiv({ cls: "easy-push-file-status", text: file.statusText });
+			const parentPath = path.posix.dirname(file.displayPath);
+			info.createDiv({ cls: "easy-push-file-path", text: path.posix.basename(file.displayPath) });
+			if (parentPath !== ".") info.createDiv({ cls: "easy-push-file-folder", text: parentPath });
+			row.createSpan({ cls: "easy-push-file-status", text: file.statusText === "Untracked" ? "New" : file.statusText });
+			if (file.state === "unpushed") {
+				const preview = row.createEl("button", { cls: "clickable-icon easy-push-preview-button", attr: { "aria-label": `Preview changes to ${file.displayPath}`, title: "Preview changes" } });
+				setIcon(preview, "file-diff");
+				this.registerDomEvent(preview, "click", (event) => { event.stopPropagation(); this.plugin.previewFile(file); });
+			}
 		}
 
 		if (this.listLimited) {
@@ -2670,11 +2878,61 @@ class EasyPushView extends ItemView {
 	}
 
 	private updateActionState() {
-		if (!this.actionButton) {
-			return;
+		const busy = this.plugin.isBusy;
+		const selectable = this.files.filter(file => file.state === "unpushed");
+		const count = this.selected.size;
+		this.selectionEl?.setText(`${count} selected`);
+		if (this.actionButton) {
+			this.actionButton.disabled = busy || count === 0;
+			this.actionButton.setText(busy ? "Pushing…" : count ? `Push selected (${count})` : "Push selected");
 		}
+		if (this.allButton) this.allButton.disabled = busy || (this.changedFileCount === 0 && this.syncStatus.ahead === 0);
+		if (this.selectAllButton) this.selectAllButton.disabled = busy || selectable.length === 0 || selectable.every(file => this.selected.has(file.repoPath));
+		if (this.clearButton) this.clearButton.disabled = busy || count === 0;
+		for (const checkbox of Array.from(this.listEl?.querySelectorAll<HTMLInputElement>('input[type="checkbox"]') ?? [])) checkbox.disabled = busy;
+	}
 
-		this.actionButton.disabled = this.selected.size === 0;
+}
+
+class ChangePreviewModal extends Modal {
+	private closed = false;
+
+	constructor(app: App, private readonly git: GitService, private readonly file: Pick<PushFile, "repoPath" | "displayPath">) {
+		super(app);
+	}
+
+	async onOpen() {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass("easy-push-diff-modal");
+		contentEl.createEl("h2", { text: path.posix.basename(this.file.displayPath) });
+		contentEl.createEl("p", { cls: "easy-push-diff-path", text: this.file.displayPath });
+		const description = contentEl.createDiv({ cls: "easy-push-form-description easy-push-diff-description", text: "Read-only file preview." });
+		const body = contentEl.createDiv({ cls: "easy-push-diff-body", attr: { "aria-busy": "true" } });
+		body.setText("Loading changes…");
+		const close = contentEl.createDiv({ cls: "easy-push-confirm-actions" }).createEl("button", { text: "Close" });
+		close.onClickEvent(() => this.close());
+		try {
+			const preview = await this.git.getFilePreview(this.file.repoPath);
+			if (this.closed) return;
+			body.empty();
+			description.setText(preview.truncated ? "Preview shortened for large files. Open the file to review the rest." : "Uncommitted changes compared with the latest local commit. Your files and staging are unchanged.");
+			const pre = body.createEl("pre", { cls: "easy-push-diff", attr: { tabindex: "0", "aria-label": "File changes" } });
+			for (const line of preview.text.split("\n")) {
+				const cls = /^(diff |index |---|\+\+\+|@@)/.test(line) ? "is-header"
+					: line.startsWith("+") ? "is-added" : line.startsWith("-") ? "is-removed" : "";
+				pre.createSpan({ cls, text: line || " " });
+			}
+		} catch (error) {
+			if (!this.closed) body.setText(`Could not preview this file: ${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			if (!this.closed) body.setAttr("aria-busy", "false");
+		}
+	}
+
+	onClose() {
+		this.closed = true;
+		this.contentEl.empty();
 	}
 }
 
@@ -2882,6 +3140,7 @@ class BranchChoiceModal extends Modal {
 class PushConfirmModal extends Modal {
 	private resolved = false;
 	private commitMessage = DEFAULT_COMMIT_MESSAGE;
+	private commitMessageEdited = false;
 	private branchName = DEFAULT_BRANCH;
 	private errorEl?: HTMLElement;
 
@@ -2917,7 +3176,7 @@ class PushConfirmModal extends Modal {
 		commitField.createEl("label", { text: "Commit message" });
 		commitField.createDiv({
 			cls: "easy-push-form-description",
-			text: "Used for this push.",
+			text: this.options.timestampCommitMessage ? "Uses local time when you press Push. You can edit it for this push." : "Used for this push.",
 		});
 		const commitInput = commitField.createEl("input", {
 			type: "text",
@@ -2927,6 +3186,7 @@ class PushConfirmModal extends Modal {
 		commitInput.value = this.commitMessage;
 		commitInput.oninput = () => {
 			this.commitMessage = commitInput.value;
+			this.commitMessageEdited = true;
 			this.errorEl?.empty();
 		};
 
@@ -2953,7 +3213,13 @@ class PushConfirmModal extends Modal {
 		const fileList = contentEl.createEl("ul", { cls: "easy-push-confirm-file-list" });
 		const maxVisibleFiles = 8;
 		for (const filePath of this.options.files.slice(0, maxVisibleFiles)) {
-			fileList.createEl("li", { text: filePath });
+			const item = fileList.createEl("li");
+			if (this.options.previewFile) {
+				const preview = item.createEl("button", { text: filePath, cls: "easy-push-confirm-preview", attr: { type: "button", title: "Preview changes" } });
+				preview.onClickEvent(() => this.options.previewFile?.(filePath));
+			} else {
+				item.setText(filePath);
+			}
 		}
 
 		const hiddenCount = this.options.files.length - maxVisibleFiles;
@@ -2972,7 +3238,8 @@ class PushConfirmModal extends Modal {
 			cls: "mod-warning",
 		});
 		pushButton.onClickEvent(() => {
-			const commitMessage = this.commitMessage.trim();
+			const commitMessage = this.options.timestampCommitMessage && !this.commitMessageEdited
+				? formatBackupCommitMessage(new Date(), this.options.dateFormat) : this.commitMessage.trim();
 			if (!commitMessage) {
 				this.errorEl?.setText("Enter a commit message.");
 				return;
@@ -2997,6 +3264,66 @@ class PushConfirmModal extends Modal {
 	private finish(result: PushConfirmationResult | null) {
 		this.resolved = true;
 		this.resolve(result);
+		this.close();
+	}
+}
+
+class GitLockModal extends Modal {
+	private resolved = false;
+	private working = false;
+
+	constructor(app: App, private inspection: LockInspection, private readonly resolve: (retry: boolean) => void) {
+		super(app);
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.createEl("h2", { text: "Git needs a moment" });
+		contentEl.createEl("p", { text: this.inspection.message });
+		contentEl.createEl("p", { text: "Your push is paused at the blocked step. Retry will continue from there." });
+		const errorEl = contentEl.createDiv({ cls: "easy-push-setup-error" });
+		const actions = contentEl.createDiv({ cls: "easy-push-confirm-actions" });
+		const cancel = actions.createEl("button", { text: "Cancel push" });
+		cancel.onClickEvent(() => this.finish(false));
+		const retry = actions.createEl("button", { text: "Retry", cls: "mod-cta" });
+		retry.onClickEvent(() => this.finish(true));
+		if (this.inspection.canRemove) {
+			contentEl.createEl("p", { text: "If you have closed Git operations on this computer and any other device syncing this vault, you can remove the leftover lock and continue. The lock is never removed automatically." });
+			const remove = actions.createEl("button", { text: "Remove leftover lock and retry" });
+			remove.onClickEvent(async () => {
+				if (this.working) return;
+				this.working = true;
+				remove.disabled = retry.disabled = cancel.disabled = true;
+				try {
+					await removeInspectedLock(this.inspection);
+					this.working = false;
+					this.finish(true);
+				} catch (error) {
+					errorEl.setText(error instanceof Error ? error.message : "Could not remove the lock. Try again.");
+					this.working = false;
+					remove.disabled = retry.disabled = cancel.disabled = false;
+				}
+			});
+		}
+	}
+
+	close() {
+		if (!this.working) super.close();
+	}
+
+	onClose() {
+		this.contentEl.empty();
+		if (!this.resolved) {
+			this.resolved = true;
+			this.resolve(false);
+		}
+	}
+
+	private finish(retry: boolean) {
+		if (this.resolved || this.working) return;
+		this.resolved = true;
+		this.resolve(retry);
 		this.close();
 	}
 }
@@ -3080,19 +3407,42 @@ class EasyPushSettingTab extends PluginSettingTab {
 			);
 		void this.updateConnectionSetting(connectionSetting);
 
-		new Setting(containerEl)
-			.setClass("easy-push-wide-setting")
+		const messageSetting = new Setting(containerEl)
+			.setClass("easy-push-message-setting")
 			.setName("Commit message")
-			.setDesc("Message used for commits created by Easy Push.")
-			.addText((text) =>
-				text
-					.setPlaceholder(DEFAULT_COMMIT_MESSAGE)
-					.setValue(this.plugin.settings.commitMessage)
-					.onChange(async (value) => {
-						this.plugin.settings.commitMessage = value.trim() || DEFAULT_COMMIT_MESSAGE;
-						await this.plugin.saveSettings();
-					}),
-			);
+			.setDesc("Choose a fixed message or an automatic backup timestamp.")
+			.addDropdown((dropdown) => dropdown
+				.addOption("custom", "Custom message")
+				.addOption("timestamp", "Backup timestamp")
+				.setValue(this.plugin.settings.commitMessageMode)
+				.onChange(async (value) => {
+					this.plugin.settings.commitMessageMode = value === "timestamp" ? "timestamp" : "custom";
+					await this.plugin.saveSettings();
+					this.display();
+				}));
+
+		const messageOptions = messageSetting.settingEl.createDiv({ cls: "easy-push-message-options" });
+		if (this.plugin.settings.commitMessageMode === "timestamp") {
+			messageOptions.createEl("label", { text: "Date format", attr: { for: "easy-push-date-format" } });
+			const input = messageOptions.createEl("input", { type: "text", cls: "easy-push-text-input", attr: { id: "easy-push-date-format", placeholder: DEFAULT_DATE_FORMAT, maxlength: "200", "aria-describedby": "easy-push-date-help easy-push-date-preview" } });
+			input.value = this.plugin.settings.dateFormat;
+			messageOptions.createDiv({ cls: "easy-push-form-description", text: "YYYY year · MM month · DD day · HH hour · mm minute · ss second. Wrap literal text in [brackets].", attr: { id: "easy-push-date-help" } });
+			const preview = messageOptions.createEl("code", { cls: "easy-push-date-preview", attr: { id: "easy-push-date-preview", "aria-live": "polite" } });
+			const updatePreview = () => preview.setText(formatBackupCommitMessage(new Date(), this.plugin.settings.dateFormat));
+			updatePreview();
+			input.oninput = () => {
+				this.plugin.settings.dateFormat = input.value.trim() || DEFAULT_DATE_FORMAT;
+				updatePreview();
+			};
+			input.onchange = () => { void this.plugin.saveData(this.plugin.settings).catch(() => new Notice("Easy Push: Could not save the date format.")); };
+			messageOptions.createDiv({ cls: "easy-push-form-description", text: "Preview uses local time. The timestamp refreshes when you confirm a push." });
+		} else {
+			messageOptions.createEl("label", { text: "Custom message", attr: { for: "easy-push-custom-message" } });
+			const input = messageOptions.createEl("input", { type: "text", cls: "easy-push-text-input", attr: { id: "easy-push-custom-message", placeholder: DEFAULT_COMMIT_MESSAGE } });
+			input.value = this.plugin.settings.commitMessage;
+			input.oninput = () => { this.plugin.settings.commitMessage = input.value.trim() || DEFAULT_COMMIT_MESSAGE; };
+			input.onchange = () => { void this.plugin.saveData(this.plugin.settings).catch(() => new Notice("Easy Push: Could not save the custom message.")); };
+		}
 
 			new Setting(containerEl)
 				.setName("Folder change markers")
@@ -3177,6 +3527,10 @@ class EasyPushSettingTab extends PluginSettingTab {
 	}
 }
 
+function formatBackupCommitMessage(date = new Date(), format = DEFAULT_DATE_FORMAT): string {
+	return `vault backup: ${moment.utc(date).local().locale("en").format(format.trim() || DEFAULT_DATE_FORMAT)}`;
+}
+
 function normalizeRepoPath(filePath: string): string {
 	return normalizePath(filePath).replace(/^\/+/, "").replace(/\/+$/, "");
 }
@@ -3184,8 +3538,9 @@ function normalizeRepoPath(filePath: string): string {
 function uniqueRepoPaths(filePaths: string[]): string[] {
 	const uniquePaths = new Set<string>();
 	for (const filePath of filePaths) {
+		if (path.isAbsolute(filePath) || filePath.includes("\0")) continue;
 		const normalized = normalizeRepoPath(filePath);
-		if (!normalized || normalized.startsWith("..")) {
+		if (!normalized || normalized === "." || normalized.split("/").includes("..")) {
 			continue;
 		}
 		uniquePaths.add(normalized);
