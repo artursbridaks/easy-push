@@ -3462,7 +3462,6 @@ class EasyPushSettingTab extends PluginSettingTab {
 	display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
-		new Setting(containerEl).setName("Easy Push").setHeading();
 
 		const render = (row: { name: string; desc?: string; render: (setting: Setting) => void }, container: HTMLElement) => {
 			row.render(new Setting(container).setName(row.name).setDesc(row.desc ?? ""));
